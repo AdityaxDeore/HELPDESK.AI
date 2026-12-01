@@ -75,11 +75,17 @@ class MockChain:
     def execute(self, *args, **kwargs):
         mock_res = MagicMock()
         if self.table_name == "profiles":
-            # The profile lookup is a bounded list query (.limit(1)), so a
-            # list is what the real client returns: wrap a single-row dict,
-            # and an empty dict is zero rows.
+            # .single() callers (save_ticket) expect a dict; .limit(1)
+            # callers (_resolve_user_profile) expect a list. Mirror the
+            # real client: unwrap after .single(), wrap after .limit(1).
+            # An empty dict is zero rows on either path.
             data = self.profile_data
-            if isinstance(data, dict):
+            if self.is_single:
+                if isinstance(data, list):
+                    data = data[0] if data else {}
+                elif isinstance(data, dict):
+                    data = data if data else {}
+            elif isinstance(data, dict):
                 data = [data] if data else []
         elif self.table_name == "tickets":
             data = self.ticket_data
