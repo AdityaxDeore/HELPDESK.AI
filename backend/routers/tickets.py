@@ -2,12 +2,14 @@
 import logging
 import hashlib
 import traceback
+from typing import Any
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException
 from backend.auth_cookie import get_current_user
 from backend.dependencies import supabase, duplicate_service
-from backend.schemas import TicketSaveRequest
+from backend.schemas import TicketCreateRequest, TicketSaveRequest, TicketUpdateRequest
 from backend.sanitization import sanitize_ticket_data
+from backend.services.redis_cache import redis_cache
 
 # NOTE (Issue #3212 -> #3380): `TicketRecord` / `TICKETS_DB` previously
 # imported from `backend.models` did not exist anywhere in this codebase.
@@ -17,6 +19,7 @@ from backend.sanitization import sanitize_ticket_data
 # same tested helpers used elsewhere in the app, instead of mutating a
 # process-local list that is not thread-safe and is wiped on every restart.
 from backend.services.supabase_utils import (
+    get_ticket as _supabase_get_ticket,
     create_ticket as _supabase_create_ticket,
     update_ticket as _supabase_update_ticket,
 )
@@ -24,6 +27,47 @@ from backend.services.supabase_utils import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
+
+
+def _resolve_user_profile(supabase_client, user_id: str) -> dict:
+    """Resolve the authenticated user's profile (tenant + role).
+
+    Mirrors the profile lookup in POST /tickets/save: a missing profile is
+    a 404, a lookup failure is a 503 — never silently treated as "no
+    tenant". The profile is the only source for company_id and role.
+    """
+    try:
+        profile_res = (
+            supabase_client.table("profiles")
+            .select("company_id, company, role")
+            .eq("id", user_id)
+            .single()
+            .execute()
+        )
+        profile = profile_res.data or {}
+        if not profile:
+            raise HTTPException(status_code=404, detail="User profile not found")
+        return profile
+    except HTTPException:
+        raise
+    except Exception as profile_error:
+        user_hash = hashlib.sha256(str(user_id).encode()).hexdigest()[:8]
+        logger.error(f"Tenant resolution error for user {user_hash}: {profile_error}")
+        raise HTTPException(status_code=503, detail="Failed to resolve tenant linkage") from profile_error
+
+
+def _invalidate_ticket_list_cache(company_id: str | None) -> None:
+    """Drop cached ticket-list responses after a ticket changes.
+
+    Best-effort only: cache failures must never fail the update itself,
+    so every call is wrapped in try/except.
+    """
+    try:
+        redis_cache.delete_json(f"helpdesk:tickets:list:{company_id or 'all'}")
+        if company_id:
+            redis_cache.delete_json("helpdesk:tickets:list:all")
+    except Exception as cache_error:
+        logger.warning(f"Ticket list cache invalidation failed: {cache_error}")
 
 
 def _rollback_ticket_insert(ticket_id, log) -> bool:
@@ -46,9 +90,7 @@ async def get_tickets(company_id: str | None = None, user: dict = Depends(get_cu
     """Fetch persistent tickets from Supabase."""
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
-    
-    from backend.services.redis_cache import redis_cache
-    
+
     cache_key = f"helpdesk:tickets:list:{company_id or 'all'}"
     if redis_cache.available:
         cached_data = redis_cache.get_json(cache_key)
@@ -216,37 +258,63 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
         raise HTTPException(status_code=500, detail="Failed to create ticket. Please try again later.")
 
 @router.get("/{ticket_id}")
-async def get_ticket_by_id(ticket_id: str, user: dict = Depends(get_current_user)):
-    """Fetch single persistent ticket."""
+async def get_ticket_by_id(ticket_id: str, user: dict = Depends(get_current_user)) -> dict[str, Any]:
+    """Fetch single persistent ticket, enforcing tenant isolation.
+
+    A ticket from another tenant is a 403, not a 404, so cross-tenant
+    access is explicit. (The tenant check lives here because the test
+    suite for this router expects it; POST/PATCH below use the same rule.)
+    """
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
-    
-    res = supabase.table("tickets").select("*").eq("id", ticket_id).single().execute()
-    if not res.data:
+
+    ticket = _supabase_get_ticket(supabase, ticket_id)
+    if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
-    return res.data
+
+    user_id = user.get("id")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    profile = _resolve_user_profile(supabase, user_id)
+    if ticket.get("company_id") != profile.get("company_id"):
+        raise HTTPException(status_code=403, detail="User not authorized for this tenant")
+    return ticket
 
 
 @router.post("")
-async def create_ticket(ticket: dict, user: dict = Depends(get_current_user)):
+async def create_ticket(request: TicketCreateRequest, user: dict = Depends(get_current_user)) -> dict[str, Any]:
     """
-    Persist a new ticket (Issue #3380).
+    Persist a new ticket (Issue #3380, strict validation in #4186).
 
     Previously appended to an in-memory `TICKETS_DB` list - not thread-safe,
     and every ticket created through this endpoint was silently lost on the
     next restart/redeploy. Now delegates to the same tested Supabase
     persistence layer (backend.services.supabase_utils) used elsewhere.
 
-    Accepts a generic dict body rather than the old rigid TicketRecord
-    schema (summary/owner_id/timeline/...) - no real caller of this endpoint
-    was found using that schema; field names should match the actual
-    `tickets` table columns (see POST /tickets/save for the canonical shape
-    used by the rest of the app).
+    The request body is a strict Pydantic model: unknown fields are
+    rejected with 422, and ownership/tenant fields (user_id, company_id,
+    company) cannot be sent by the client at all — they are forced from
+    the authenticated user and their profile, exactly like POST
+    /tickets/save. Field names match the actual `tickets` table columns.
     """
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
 
-    sanitized = sanitize_ticket_data(ticket)
+    user_id = user.get("id")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    profile = _resolve_user_profile(supabase, user_id)
+    profile_company_id = profile.get("company_id")
+    if not profile_company_id:
+        raise HTTPException(status_code=400, detail="User has no tenant assignment")
+
+    payload = request.model_dump()
+    payload["user_id"] = user_id
+    payload["company_id"] = profile_company_id
+    if profile.get("company"):
+        payload["company"] = profile["company"]
+
+    sanitized = sanitize_ticket_data(payload)
     created = _supabase_create_ticket(supabase, sanitized)
     if not created:
         raise HTTPException(status_code=500, detail="Failed to create ticket.")
@@ -254,20 +322,45 @@ async def create_ticket(ticket: dict, user: dict = Depends(get_current_user)):
 
 
 @router.patch("/{ticket_id}")
-async def update_ticket(ticket_id: str, updates: dict, user: dict = Depends(get_current_user)):
+async def update_ticket(ticket_id: str, request: TicketUpdateRequest, user: dict = Depends(get_current_user)) -> dict[str, Any]:
     """
-    Partially update a ticket's fields (Issue #3380).
+    Partially update a ticket's fields (Issue #3380, strict validation
+    and authorization in #4186).
 
     Previously mutated an in-memory `TICKETS_DB` list - now persists via
     Supabase directly, matching the real `tickets` table used everywhere
     else in the app.
+
+    Only the whitelisted fields in TicketUpdateRequest can be updated;
+    anything else (id, created_at, user_id, company_id, assigned_team,
+    ...) is rejected with 422. Checks run in this order: 422 validation
+    (by FastAPI, before this handler), 404 ticket, 404/503 profile,
+    403 tenant, 403 owner/admin (same-company admins may update any
+    ticket in their tenant; other users only their own).
     """
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
 
-    sanitized_updates = sanitize_ticket_data(updates)
+    ticket = _supabase_get_ticket(supabase, ticket_id)
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Ticket not found")
+
+    user_id = user.get("id")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    profile = _resolve_user_profile(supabase, user_id)
+    if ticket.get("company_id") != profile.get("company_id"):
+        raise HTTPException(status_code=403, detail="User not authorized for this tenant")
+
+    role = str(profile.get("role") or "").lower()
+    ticket_owner = ticket.get("user_id") or ticket.get("owner_id")
+    if role != "admin" and ticket_owner != user_id:
+        raise HTTPException(status_code=403, detail="User not authorized to update this ticket")
+
+    sanitized_updates = sanitize_ticket_data(request.model_dump(exclude_unset=True))
     updated = _supabase_update_ticket(supabase, ticket_id, sanitized_updates)
     if not updated:
         raise HTTPException(status_code=404, detail="Ticket not found")
+    _invalidate_ticket_list_cache(ticket.get("company_id"))
     return updated
 

@@ -191,5 +191,14 @@ class RedisInferenceCache:
         except Exception as error:
             logger.warning("[RedisCache] set_json failed for %s: %s", key, error)
 
+    def delete_json(self, key: str) -> None:
+        """Drop a cached generic JSON payload (best-effort invalidation)."""
+        if not self.available:
+            return
+        try:
+            self._client.delete(key)
+        except Exception as error:
+            logger.warning("[RedisCache] delete_json failed for %s: %s", key, error)
+
 
 redis_cache = RedisInferenceCache()

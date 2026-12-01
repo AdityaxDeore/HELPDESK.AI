@@ -13,8 +13,18 @@ main.supabase = MagicMock()
 
 from main import app, get_current_user
 from fastapi.testclient import TestClient
+from backend.csrf import CSRF_COOKIE_NAME, generate_csrf_token
+from backend.routers import tickets as tickets_router
 
 client = TestClient(app)
+
+# The app enables CSRFTokenMiddleware for all non-safe methods, so every
+# POST/PATCH in this file must send a matching csrf cookie + header or it
+# fails with 403 before reaching the endpoint under test.
+_CSRF_TOKEN = generate_csrf_token()
+client.cookies.set(CSRF_COOKIE_NAME, _CSRF_TOKEN)
+CSRF_HEADERS = {"X-CSRF-Token": _CSRF_TOKEN}
+AUTH_HEADERS = {"Authorization": "Bearer test-token", "X-CSRF-Token": _CSRF_TOKEN}
 
 # Mock user data
 MOCK_USER = {
@@ -108,14 +118,19 @@ def setup_dependency_override():
 
 @pytest.fixture(autouse=True)
 def setup_global_supabase_mock():
-    """Globally mock main.supabase for every test to avoid missing env/connection issues."""
-    original_supabase = main.supabase
-    main.supabase = make_mock_supabase(
+    """Globally mock the router's supabase client for every test.
+
+    The ticket endpoints read `supabase` from backend.routers.tickets
+    (bound at import from backend.dependencies), NOT from main.supabase,
+    so the mock must be installed on the router module to take effect.
+    """
+    original_supabase = tickets_router.supabase
+    tickets_router.supabase = make_mock_supabase(
         profile_data={"id": "test-user-id-123", "company_id": "test-company-id", "role": "admin"},
         ticket_data=MOCK_TICKET
     )
-    yield main.supabase
-    main.supabase = original_supabase
+    yield tickets_router.supabase
+    tickets_router.supabase = original_supabase
 
 
 class TestGetTickets:
@@ -127,7 +142,7 @@ class TestGetTickets:
         response = client.get("/tickets")
         assert response.status_code == 401
 
-    @patch("main.supabase")
+    @patch("backend.routers.tickets.supabase")
     def test_get_tickets_with_auth(self, mock_supabase):
         """Test that /tickets returns tickets for authenticated user."""
         mock_client = make_mock_supabase(
@@ -136,7 +151,7 @@ class TestGetTickets:
         )
         mock_supabase.table.side_effect = mock_client.table.side_effect
 
-        response = client.get("/tickets", headers={"Authorization": "Bearer test-token"})
+        response = client.get("/tickets", headers=AUTH_HEADERS)
         assert response.status_code == 200
         assert len(response.json()) == 1
         assert response.json()[0]["id"] == "ticket-123"
@@ -163,10 +178,10 @@ class TestSaveTicket:
             "sla_breach_at": "2026-06-02T00:00:00Z",
             "metadata": {},
             "routing_confidence": 0.8
-        })
+        }, headers=CSRF_HEADERS)
         assert response.status_code == 401
 
-    @patch("main.supabase")
+    @patch("backend.routers.tickets.supabase")
     def test_save_ticket_uses_auth_user_id(self, mock_supabase):
         """Test that /tickets/save rejects mismatched user_id with 403."""
         mock_client = make_mock_supabase(
@@ -191,7 +206,7 @@ class TestSaveTicket:
             "sla_breach_at": "2026-06-02T00:00:00Z",
             "metadata": {},
             "routing_confidence": 0.8
-        }, headers={"Authorization": "Bearer test-token"})
+        }, headers=AUTH_HEADERS)
 
         # Should be rejected with 403 Forbidden
         assert response.status_code == 403
@@ -206,7 +221,7 @@ class TestGetTicketById:
         response = client.get("/tickets/ticket-123")
         assert response.status_code == 401
 
-    @patch("main.supabase")
+    @patch("backend.routers.tickets.supabase")
     def test_get_ticket_by_id_tenant_isolation(self, mock_supabase):
         """Test that /tickets/{ticket_id} enforces tenant isolation."""
         # Mock user profile from test-company-id, but ticket belongs to other-company-id
@@ -216,11 +231,11 @@ class TestGetTicketById:
         )
         mock_supabase.table.side_effect = mock_client.table.side_effect
 
-        response = client.get("/tickets/ticket-123", headers={"Authorization": "Bearer test-token"})
+        response = client.get("/tickets/ticket-123", headers=AUTH_HEADERS)
         assert response.status_code == 403
         assert "not authorized for this tenant" in response.json()["detail"].lower()
 
-    @patch("main.supabase")
+    @patch("backend.routers.tickets.supabase")
     def test_get_ticket_by_id_same_company(self, mock_supabase):
         """Test that /tickets/{ticket_id} allows access to same company tickets."""
         mock_client = make_mock_supabase(
@@ -229,7 +244,7 @@ class TestGetTicketById:
         )
         mock_supabase.table.side_effect = mock_client.table.side_effect
 
-        response = client.get("/tickets/ticket-123", headers={"Authorization": "Bearer test-token"})
+        response = client.get("/tickets/ticket-123", headers=AUTH_HEADERS)
         assert response.status_code == 200
         assert response.json()["id"] == "ticket-123"
 
@@ -250,27 +265,32 @@ class TestCreateTicketAuth:
             "assigned_team": "support",
             "status": "open",
             "company_id": "test-company-id"
-        })
+        }, headers=CSRF_HEADERS)
         assert response.status_code == 401
 
     def test_create_ticket_with_auth(self):
-        """Test that POST /tickets works with authentication and binds owner_id."""
+        """Test that POST /tickets works with authentication and binds owner/tenant.
+
+        The client must NOT send user_id/company_id: they are rejected with
+        422 (see TestCreateTicketValidation) and forced server-side from
+        the authenticated user and their profile.
+        """
         response = client.post("/tickets", json={
-            "user_id": "test-user-id-123",
             "subject": "Test",
             "description": "Test",
             "category": "general",
             "subcategory": "other",
             "priority": "low",
             "assigned_team": "support",
-            "status": "open",
-            "company_id": "test-company-id"
-        }, headers={"Authorization": "Bearer test-token"})
+            "status": "open"
+        }, headers=AUTH_HEADERS)
         assert response.status_code in (200, 201)
-        # Verify user_id was bound to authenticated user
+        # Verify user_id/company_id were bound server-side, not from the body
         data = response.json()
         assert data.get("user_id") == "test-user-id-123", \
             f"Expected user_id to be authenticated user, got {data.get('user_id')}"
+        assert data.get("company_id") == "test-company-id", \
+            f"Expected company_id to be the user's tenant, got {data.get('company_id')}"
 
 
 class TestUpdateTicketAuth:
@@ -279,10 +299,10 @@ class TestUpdateTicketAuth:
     def test_update_ticket_requires_auth(self):
         """Test that PATCH /tickets/{ticket_id} requires authentication."""
         app.dependency_overrides.pop(get_current_user, None)
-        response = client.patch("/tickets/ticket-123", json={"status": "closed"})
+        response = client.patch("/tickets/ticket-123", json={"status": "closed"}, headers=CSRF_HEADERS)
         assert response.status_code == 401
 
-    @patch("main.supabase")
+    @patch("backend.routers.tickets.supabase")
     def test_update_ticket_with_auth(self, mock_supabase):
         """Test that PATCH /tickets/{ticket_id} works with authentication."""
         mock_client = make_mock_supabase(
@@ -293,24 +313,22 @@ class TestUpdateTicketAuth:
 
         # First create a ticket we own
         create_response = client.post("/tickets", json={
-            "user_id": "test-user-id-123",
             "subject": "Test Update",
             "description": "Test",
             "category": "general",
             "subcategory": "other",
             "priority": "low",
             "assigned_team": "support",
-            "status": "open",
-            "company_id": "test-company-id"
-        }, headers={"Authorization": "Bearer test-token"})
+            "status": "open"
+        }, headers=AUTH_HEADERS)
         assert create_response.status_code in (200, 201)
 
         # Now update it
         response = client.patch("/tickets/ticket-123", json={"status": "closed"},
-                                headers={"Authorization": "Bearer test-token"})
+                                headers=AUTH_HEADERS)
         assert response.status_code in (200, 204)
 
-    @patch("main.supabase")
+    @patch("backend.routers.tickets.supabase")
     def test_update_ticket_rejects_non_owner(self, mock_supabase):
         """PATCH must reject authenticated users who do not own the ticket."""
         profile = {
@@ -335,16 +353,35 @@ class TestUpdateTicketAuth:
         response = client.patch(
             "/tickets/ticket-123",
             json={"status": "closed"},
-            headers={"Authorization": "Bearer test-token"},
+            headers=AUTH_HEADERS,
         )
 
         assert response.status_code == 403
         assert "not authorized" in response.json()["detail"]
         ticket_query.update.assert_not_called()
 
-    @patch("main.supabase")
+    def test_update_ticket_rejects_non_whitelisted_fields(self):
+        """PATCH with ownership/routing fields is rejected with 422 (issue #4186).
+
+        extra="forbid" means the endpoint no longer silently drops
+        owner_id/assigned_team/ticket_id — the client is told the fields
+        are not allowed. assigned_team is immutable via generic PATCH.
+        """
+        response = client.patch(
+            "/tickets/ticket-123",
+            json={
+                "status": "closed",
+                "owner_id": "attacker-user-id",
+                "assigned_team": "Security",
+                "ticket_id": "rewritten",
+            },
+            headers=AUTH_HEADERS,
+        )
+        assert response.status_code == 422
+
+    @patch("backend.routers.tickets.supabase")
     def test_update_ticket_allows_only_whitelisted_fields(self, mock_supabase):
-        """PATCH should ignore ownership/routing fields and update only allowed fields."""
+        """PATCH with only whitelisted fields updates exactly those fields."""
         profile = {
             "id": "test-user-id-123",
             "company_id": "test-company-id",
@@ -369,17 +406,181 @@ class TestUpdateTicketAuth:
 
         response = client.patch(
             "/tickets/ticket-123",
-            json={
-                "status": "closed",
-                "owner_id": "attacker-user-id",
-                "assigned_team": "Security",
-                "ticket_id": "rewritten",
-            },
-            headers={"Authorization": "Bearer test-token"},
+            json={"status": "closed"},
+            headers=AUTH_HEADERS,
         )
 
         assert response.status_code == 200
         ticket_query.update.assert_called_once_with({"status": "closed"})
+
+
+class TestCreateTicketValidation:
+    """Tests for POST /tickets strict Pydantic validation (issue #4186)."""
+
+    VALID_BODY = {
+        "subject": "Test",
+        "description": "Test description",
+        "category": "general",
+        "subcategory": "other",
+        "priority": "low",
+        "assigned_team": "support",
+        "status": "open",
+    }
+
+    @pytest.mark.parametrize(
+        "field", ["user_id", "company_id", "company", "id", "created_at", "owner_id", "ticket_id"]
+    )
+    def test_create_ticket_rejects_forbidden_fields(self, field):
+        """Ownership/tenant/immutable fields cannot be sent by the client."""
+        body = {**self.VALID_BODY, field: "forged-value"}
+        response = client.post("/tickets", json=body, headers=AUTH_HEADERS)
+        assert response.status_code == 422
+
+    @pytest.mark.parametrize(
+        "field", ["subject", "description", "category", "subcategory", "priority", "assigned_team"]
+    )
+    def test_create_ticket_rejects_missing_required_fields(self, field):
+        """Required content fields cannot be omitted."""
+        body = {k: v for k, v in self.VALID_BODY.items() if k != field}
+        response = client.post("/tickets", json=body, headers=AUTH_HEADERS)
+        assert response.status_code == 422
+
+    def test_create_ticket_rejects_empty_body(self):
+        """An empty POST body is a 422, not a silently created ticket."""
+        response = client.post("/tickets", json={}, headers=AUTH_HEADERS)
+        assert response.status_code == 422
+
+    def test_create_ticket_rejects_wrong_types(self):
+        """Non-string values for string fields are a 422 (no silent coercion)."""
+        body = {**self.VALID_BODY, "priority": 5}
+        response = client.post("/tickets", json=body, headers=AUTH_HEADERS)
+        assert response.status_code == 422
+
+
+class TestUpdateTicketValidation:
+    """Tests for PATCH /tickets/{ticket_id} strict validation (issue #4186)."""
+
+    @pytest.mark.parametrize(
+        "field",
+        ["user_id", "company_id", "company", "id", "created_at", "owner_id", "assigned_team", "ticket_id"],
+    )
+    def test_update_ticket_rejects_forbidden_fields(self, field):
+        """Ownership/tenant/immutable fields cannot be patched."""
+        body = {"status": "closed", field: "forged-value"}
+        response = client.patch("/tickets/ticket-123", json=body, headers=AUTH_HEADERS)
+        assert response.status_code == 422
+
+    def test_update_ticket_rejects_empty_patch(self):
+        """An empty PATCH body is a 422 — at least one field is required."""
+        response = client.patch("/tickets/ticket-123", json={}, headers=AUTH_HEADERS)
+        assert response.status_code == 422
+
+    def test_update_ticket_rejects_wrong_types(self):
+        """Non-string values for string fields are a 422 (no silent coercion)."""
+        response = client.patch("/tickets/ticket-123", json={"priority": 5}, headers=AUTH_HEADERS)
+        assert response.status_code == 422
+
+
+class TestUpdateTicketTenantMatrix:
+    """Tenant/owner authorization matrix for PATCH /tickets/{ticket_id} (issue #4186).
+
+    Order of checks: 404 ticket -> 404/503 profile -> 403 tenant ->
+    403 owner/admin -> update. Each test pins one cell of the matrix.
+    """
+
+    @staticmethod
+    def _mock_queries(mock_supabase, profile, ticket, updated=None):
+        profile_query = MagicMock()
+        profile_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
+            data=profile
+        )
+        ticket_query = MagicMock()
+        ticket_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
+            data=ticket
+        )
+        if updated is not None:
+            ticket_query.update.return_value.eq.return_value.execute.return_value = MagicMock(data=[updated])
+        mock_supabase.table.side_effect = [ticket_query, profile_query, ticket_query]
+        return ticket_query, profile_query
+
+    @patch("backend.routers.tickets.supabase")
+    def test_update_cross_company_denied_update_never_called(self, mock_supabase):
+        """Cross-tenant PATCH is 403 and the update never runs — even for admins."""
+        profile = {"id": "test-user-id-123", "company_id": "test-company-id", "role": "admin"}
+        ticket = {"id": "ticket-123", "user_id": "test-user-id-123", "company_id": "other-company-id"}
+        ticket_query, _ = self._mock_queries(mock_supabase, profile, ticket)
+
+        response = client.patch("/tickets/ticket-123", json={"status": "closed"}, headers=AUTH_HEADERS)
+
+        assert response.status_code == 403
+        assert "not authorized for this tenant" in response.json()["detail"]
+        ticket_query.update.assert_not_called()
+
+    @patch("backend.routers.tickets.supabase")
+    def test_update_same_company_owner_allowed(self, mock_supabase):
+        """A standard user may update their own ticket in their own tenant."""
+        profile = {"id": "test-user-id-123", "company_id": "test-company-id", "role": "user"}
+        ticket = {"id": "ticket-123", "user_id": "test-user-id-123", "company_id": "test-company-id"}
+        updated = {**ticket, "status": "closed"}
+        ticket_query, _ = self._mock_queries(mock_supabase, profile, ticket, updated=updated)
+
+        response = client.patch("/tickets/ticket-123", json={"status": "closed"}, headers=AUTH_HEADERS)
+
+        assert response.status_code == 200
+        ticket_query.update.assert_called_once_with({"status": "closed"})
+
+    @patch("backend.routers.tickets.supabase")
+    def test_update_same_company_admin_allowed(self, mock_supabase):
+        """A same-company admin may update a ticket they do not own."""
+        profile = {"id": "test-user-id-123", "company_id": "test-company-id", "role": "admin"}
+        ticket = {"id": "ticket-123", "user_id": "other-user-id", "company_id": "test-company-id"}
+        updated = {**ticket, "status": "closed"}
+        ticket_query, _ = self._mock_queries(mock_supabase, profile, ticket, updated=updated)
+
+        response = client.patch("/tickets/ticket-123", json={"status": "closed"}, headers=AUTH_HEADERS)
+
+        assert response.status_code == 200
+        ticket_query.update.assert_called_once_with({"status": "closed"})
+
+    @patch("backend.routers.tickets.supabase")
+    def test_update_missing_ticket_returns_404_before_403(self, mock_supabase):
+        """A missing ticket is 404 even when the tenant would also mismatch."""
+        profile = {"id": "test-user-id-123", "company_id": "other-company-id", "role": "admin"}
+        ticket_query = MagicMock()
+        ticket_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
+            data=None
+        )
+        profile_query = MagicMock()
+        profile_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
+            data=profile
+        )
+        mock_supabase.table.side_effect = [ticket_query, profile_query]
+
+        response = client.patch("/tickets/ticket-123", json={"status": "closed"}, headers=AUTH_HEADERS)
+
+        assert response.status_code == 404
+        assert "Ticket not found" in response.json()["detail"]
+        ticket_query.update.assert_not_called()
+
+    @patch("backend.routers.tickets.supabase")
+    def test_update_missing_profile_returns_404(self, mock_supabase):
+        """PATCH with no user profile is 404 (profile is the tenant source)."""
+        ticket = {"id": "ticket-123", "user_id": "test-user-id-123", "company_id": "test-company-id"}
+        ticket_query = MagicMock()
+        ticket_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
+            data=ticket
+        )
+        profile_query = MagicMock()
+        profile_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
+            data={}
+        )
+        mock_supabase.table.side_effect = [ticket_query, profile_query]
+
+        response = client.patch("/tickets/ticket-123", json={"status": "closed"}, headers=AUTH_HEADERS)
+
+        assert response.status_code == 404
+        assert "User profile not found" in response.json()["detail"]
+        ticket_query.update.assert_not_called()
 
 
 class TestGetTicketAuditLogsAuth:
@@ -391,7 +592,7 @@ class TestGetTicketAuditLogsAuth:
         response = client.get("/tickets/ticket-123/audit_logs?company_id=test-company-id")
         assert response.status_code == 401
 
-    @patch("main.supabase")
+    @patch("backend.routers.tickets.supabase")
     def test_get_audit_logs_tenant_isolation(self, mock_supabase):
         """Test that /tickets/{ticket_id}/audit_logs enforces tenant isolation."""
         user_profile = {"id": "test-user-id-123", "company_id": "test-company-id", "role": "admin"}
@@ -403,10 +604,10 @@ class TestGetTicketAuditLogsAuth:
         )
         mock_supabase.table.side_effect = mock_client.table.side_effect
 
-        response = client.get("/tickets/ticket-123/audit_logs?company_id=other-company-id", headers={"Authorization": "Bearer test-token"})
+        response = client.get("/tickets/ticket-123/audit_logs?company_id=other-company-id", headers=AUTH_HEADERS)
         assert response.status_code == 403
 
-    @patch("main.supabase")
+    @patch("backend.routers.tickets.supabase")
     def test_get_audit_logs_standard_user_not_owner(self, mock_supabase):
         """Test that a standard user cannot view audit logs of a ticket they do not own."""
         user_profile = {"id": "test-user-id-123", "company_id": "test-company-id", "role": "user"}
@@ -418,10 +619,10 @@ class TestGetTicketAuditLogsAuth:
         )
         mock_supabase.table.side_effect = mock_client.table.side_effect
 
-        response = client.get("/tickets/ticket-123/audit_logs?company_id=test-company-id", headers={"Authorization": "Bearer test-token"})
+        response = client.get("/tickets/ticket-123/audit_logs?company_id=test-company-id", headers=AUTH_HEADERS)
         assert response.status_code == 403
 
-    @patch("main.supabase")
+    @patch("backend.routers.tickets.supabase")
     def test_get_audit_logs_standard_user_owner(self, mock_supabase):
         """Test that a standard user can view audit logs of a ticket they own."""
         user_profile = {"id": "test-user-id-123", "company_id": "test-company-id", "role": "user"}
@@ -441,11 +642,11 @@ class TestGetTicketAuditLogsAuth:
         )
         mock_supabase.table.side_effect = mock_client.table.side_effect
 
-        response = client.get("/tickets/ticket-123/audit_logs?company_id=test-company-id", headers={"Authorization": "Bearer test-token"})
+        response = client.get("/tickets/ticket-123/audit_logs?company_id=test-company-id", headers=AUTH_HEADERS)
         assert response.status_code == 200
         assert len(response.json()) == 1
 
-    @patch("main.supabase")
+    @patch("backend.routers.tickets.supabase")
     def test_get_audit_logs_admin_user_not_owner(self, mock_supabase):
         """Test that an admin user can view audit logs of a ticket in their company they do not own."""
         user_profile = {"id": "test-user-id-123", "company_id": "test-company-id", "role": "admin"}
@@ -465,7 +666,7 @@ class TestGetTicketAuditLogsAuth:
         )
         mock_supabase.table.side_effect = mock_client.table.side_effect
 
-        response = client.get("/tickets/ticket-123/audit_logs?company_id=test-company-id", headers={"Authorization": "Bearer test-token"})
+        response = client.get("/tickets/ticket-123/audit_logs?company_id=test-company-id", headers=AUTH_HEADERS)
         assert response.status_code == 200
         assert len(response.json()) == 1
 

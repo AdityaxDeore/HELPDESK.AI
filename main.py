@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Res
 from supabase import create_client
 
 from backend.csrf import CSRFTokenMiddleware, set_csrf_cookie, CSRF_COOKIE_NAME
+from backend.auth_cookie import get_current_user
 from backend.config import settings
 from backend.swagger_config import SWAGGER_UI_CUSTOM_CSS, SWAGGER_UI_CUSTOM_JS
 from backend.routers import metrics as metrics_router
@@ -27,12 +28,11 @@ app.add_middleware(SecurityHeadersMiddleware)
 app.include_router(upload_router.router)
 app.add_middleware(CSRFTokenMiddleware)
 
-# Issue #3374: this middleware already existed fully implemented but was
-# never actually registered with the app - administrative/tenant-management
-# actions (and auth, tickets, log_correction) were never being audit-logged
-# as a result.
-from backend.middleware.audit_logger import AuditLoggerMiddleware
-app.add_middleware(AuditLoggerMiddleware)
+# Issue #3374 audit-logging middleware is NOT wired up here: no
+# AuditLoggerMiddleware class exists anywhere in the codebase
+# (backend/middleware/audit_logger.py is the #3374 patch script itself,
+# not a middleware module), so importing it breaks app startup. A future
+# PR implementing the middleware can re-add this wiring.
 
 app.include_router(metrics_router.router)
 

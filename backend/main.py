@@ -30,6 +30,14 @@ import asyncio
 from pathlib import Path
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
+from backend.schemas import (
+    BugReportAnalysisRequest,
+    BugReportAnalysisResponse,
+    HealthResponse,
+    ReadinessResponse,
+    TroubleshootRequest,
+    TroubleshootResponse,
+)
 
 # Load environment variables from backend/.env
 env_path = Path(__file__).parent / '.env'
@@ -232,17 +240,6 @@ class TicketRecord(BaseModel):
 
 # --- In-Memory Database (to be replaced with SQL later) ---
 TICKETS_DB: list[TicketRecord] = []
-
-
-class HealthResponse(BaseModel):
-    status: str
-    classifier_loaded: bool
-    ner_loaded: bool
-
-
-class ReadinessResponse(BaseModel):
-    status: str
-    checks: dict[str, bool]
 
 
 # ---------------------------------------------------------------------------
@@ -583,18 +580,6 @@ async def trigger_auto_close(authorization: str | None = Header(None)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-class TroubleshootRequest(BaseModel):
-    text: str
-    category: str
-    history: list[dict] = Field(default_factory=list)
-
-
-class TroubleshootResponse(BaseModel):
-    step_text: str
-    options: list[str]
-    is_final: bool
-
-
 @app.post("/ai/troubleshoot", response_model=TroubleshootResponse)
 async def troubleshoot(request: TroubleshootRequest):
     """Get dynamic troubleshooting steps from Gemini."""
@@ -611,17 +596,6 @@ async def troubleshoot(request: TroubleshootRequest):
         request.category,
     )
     return TroubleshootResponse(**result)
-
-
-class BugReportAnalysisRequest(BaseModel):
-    bug_title: str
-    description: str
-    steps_to_reproduce: str = ""
-    console_errors: list[str] = Field(default_factory=list)
-
-
-class BugReportAnalysisResponse(BaseModel):
-    probable_cause: str
 
 
 @app.post("/ai/analyze_bug", response_model=BugReportAnalysisResponse)

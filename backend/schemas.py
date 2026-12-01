@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Optional, List, Dict, Any
 class TicketRequest(BaseModel):
     text: str
@@ -32,6 +32,51 @@ class TicketSaveRequest(BaseModel):
     ocr_text: str = ""
     needs_review: bool = False
     routing_confidence: float
+
+
+# ─── Ticket create/update schemas (issue #4186) ────────────────────────────
+# POST /tickets and PATCH /tickets/{id} previously took raw dicts with no
+# validation and no tenant checks. These strict models replace them.
+# `extra="forbid"` rejects any field not listed here, so clients cannot
+# smuggle immutable/ownership fields (id, created_at, user_id, company_id,
+# company, owner_id, assigned_team, ...) into either endpoint.
+# Deliberately NO Literal enums for status/priority: no closed value set
+# was verified against the frontend or the DB, so plain str with length
+# bounds is used instead of hard-coding a list that could reject valid
+# values.
+class TicketCreateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    subject: str = Field(min_length=1, max_length=500)
+    description: str = Field(min_length=1, max_length=10000)
+    category: str = Field(min_length=1, max_length=100)
+    subcategory: str = Field(min_length=1, max_length=100)
+    priority: str = Field(min_length=1, max_length=32)
+    assigned_team: str = Field(min_length=1, max_length=100)
+    status: str = Field(default="open", min_length=1, max_length=32)
+    auto_resolve: bool = False
+    needs_review: bool = False
+    image_url: str | None = Field(default=None, max_length=2048)
+    metadata: dict = Field(default_factory=dict)
+
+
+class TicketUpdateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    subject: str | None = Field(default=None, min_length=1, max_length=500)
+    description: str | None = Field(default=None, min_length=1, max_length=10000)
+    category: str | None = Field(default=None, min_length=1, max_length=100)
+    subcategory: str | None = Field(default=None, min_length=1, max_length=100)
+    priority: str | None = Field(default=None, min_length=1, max_length=32)
+    status: str | None = Field(default=None, min_length=1, max_length=32)
+    auto_resolve: bool | None = None
+    needs_review: bool | None = None
+
+    @model_validator(mode="after")
+    def _require_at_least_one_field(self) -> "TicketUpdateRequest":
+        if not self.model_fields_set:
+            raise ValueError("At least one field must be provided for update")
+        return self
 
 
 class DuplicateInfo(BaseModel):
@@ -76,6 +121,46 @@ class TicketResponse(BaseModel):
     original_text: str | None = None
     translated_text: str | None = None
     translation_confidence: float | None = None
+
+
+# ─── AI troubleshooting / bug-report schemas ───────────────────────────────
+# Canonical definitions (moved here from backend/main.py so the routers can
+# share them via backend.models without importing the monolith).
+class TroubleshootRequest(BaseModel):
+    text: str
+    category: str
+    history: list[dict] = Field(default_factory=list)
+
+
+class TroubleshootResponse(BaseModel):
+    step_text: str
+    options: list[str]
+    is_final: bool
+
+
+class BugReportAnalysisRequest(BaseModel):
+    bug_title: str
+    description: str
+    steps_to_reproduce: str = ""
+    console_errors: list[str] = Field(default_factory=list)
+
+
+class BugReportAnalysisResponse(BaseModel):
+    probable_cause: str
+
+
+# ─── Health / readiness schemas ────────────────────────────────────────────
+# Canonical definitions (moved here from backend/main.py so the health router
+# can share them via backend.schemas without importing the monolith).
+class HealthResponse(BaseModel):
+    status: str
+    classifier_loaded: bool
+    ner_loaded: bool
+
+
+class ReadinessResponse(BaseModel):
+    status: str
+    checks: dict[str, bool]
 
 
 # ─── Profile update schema (closes #2894) ──────────────────────────────────

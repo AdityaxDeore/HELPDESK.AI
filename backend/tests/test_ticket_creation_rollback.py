@@ -17,8 +17,14 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 import main
 from main import app, get_current_user
 from fastapi.testclient import TestClient
+from backend.csrf import CSRF_COOKIE_NAME, generate_csrf_token
 
 client = TestClient(app)
+
+# The app enables CSRFTokenMiddleware for all non-safe methods.
+_CSRF_TOKEN = generate_csrf_token()
+client.cookies.set(CSRF_COOKIE_NAME, _CSRF_TOKEN)
+AUTH_HEADERS = {"Authorization": "Bearer test-token", "X-CSRF-Token": _CSRF_TOKEN}
 
 MOCK_USER = {
     "id": "test-user-id-123",
@@ -154,7 +160,7 @@ class TestTicketCreationRollback:
             response = client.post(
                 "/tickets/save",
                 json=VALID_TICKET_PAYLOAD,
-                headers={"Authorization": "Bearer test-token"},
+                headers=AUTH_HEADERS,
             )
 
         assert response.status_code == 200
@@ -183,7 +189,7 @@ class TestTicketCreationRollback:
             response = client.post(
                 "/tickets/save",
                 json=VALID_TICKET_PAYLOAD,
-                headers={"Authorization": "Bearer test-token"},
+                headers=AUTH_HEADERS,
             )
 
         assert response.status_code == 500
@@ -214,7 +220,7 @@ class TestTicketCreationRollback:
             response = client.post(
                 "/tickets/save",
                 json=VALID_TICKET_PAYLOAD,
-                headers={"Authorization": "Bearer test-token"},
+                headers=AUTH_HEADERS,
             )
 
         assert response.status_code == 500
@@ -245,7 +251,7 @@ class TestTicketCreationRollback:
             response = client.post(
                 "/tickets/save",
                 json=VALID_TICKET_PAYLOAD,
-                headers={"Authorization": "Bearer test-token"},
+                headers=AUTH_HEADERS,
             )
 
         assert response.status_code == 500
@@ -272,7 +278,7 @@ class TestTicketCreationRollback:
             response = client.post(
                 "/tickets/save",
                 json=payload,
-                headers={"Authorization": "Bearer test-token"},
+                headers=AUTH_HEADERS,
             )
 
         assert response.status_code == 200

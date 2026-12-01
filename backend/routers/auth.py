@@ -141,7 +141,7 @@ async def get_current_user(request: Request) -> dict:
 
 @router.post("/login")
 @limiter.limit(AUTH_LIMIT)
-async def auth_login(body: LoginBody, response: Response):
+async def auth_login(request: Request, body: LoginBody, response: Response):
     """Authenticate a user with email and password.
 
     On success, sets HttpOnly session cookies (access_token + refresh_token)
@@ -170,7 +170,7 @@ async def auth_login(body: LoginBody, response: Response):
 
 @router.post("/signup")
 @limiter.limit(AUTH_LIMIT)
-async def auth_signup(body: SignupBody, response: Response):
+async def auth_signup(request: Request, body: SignupBody, response: Response):
     """Register a new user account.
 
     Accepts email, password, and optional full_name/role/company metadata.
