@@ -75,7 +75,12 @@ class MockChain:
     def execute(self, *args, **kwargs):
         mock_res = MagicMock()
         if self.table_name == "profiles":
+            # The profile lookup is a bounded list query (.limit(1)), so a
+            # list is what the real client returns: wrap a single-row dict,
+            # and an empty dict is zero rows.
             data = self.profile_data
+            if isinstance(data, dict):
+                data = [data] if data else []
         elif self.table_name == "tickets":
             data = self.ticket_data
             if self.is_single and isinstance(data, list):
@@ -248,6 +253,24 @@ class TestGetTicketById:
         assert response.status_code == 200
         assert response.json()["id"] == "ticket-123"
 
+    @patch("backend.routers.tickets.supabase")
+    def test_get_ticket_by_id_null_tenant_denied(self, mock_supabase):
+        """A ticket and a profile that both lack a tenant must not match.
+
+        profiles.company_id and tickets.company_id are both nullable, so a
+        plain None == None comparison would grant access. A missing tenant
+        on either side is a 403.
+        """
+        mock_client = make_mock_supabase(
+            profile_data={"id": "test-user-id-123", "company_id": None, "role": "admin"},
+            ticket_data={**MOCK_TICKET, "company_id": None}
+        )
+        mock_supabase.table.side_effect = mock_client.table.side_effect
+
+        response = client.get("/tickets/ticket-123", headers=AUTH_HEADERS)
+        assert response.status_code == 403
+        assert "not authorized for this tenant" in response.json()["detail"].lower()
+
 
 class TestCreateTicketAuth:
     """Tests for POST /tickets endpoint authentication."""
@@ -291,6 +314,15 @@ class TestCreateTicketAuth:
             f"Expected user_id to be authenticated user, got {data.get('user_id')}"
         assert data.get("company_id") == "test-company-id", \
             f"Expected company_id to be the user's tenant, got {data.get('company_id')}"
+        # The response echoes MOCK_TICKET regardless of the insert payload,
+        # so assert ownership on the payload actually sent to insert.
+        insert_call = tickets_router.supabase.chains["tickets"].insert.call_args
+        assert insert_call is not None, "expected an insert into tickets"
+        insert_payload = insert_call.args[0]
+        assert insert_payload.get("user_id") == "test-user-id-123", \
+            f"Expected insert user_id to be authenticated user, got {insert_payload.get('user_id')}"
+        assert insert_payload.get("company_id") == "test-company-id", \
+            f"Expected insert company_id to be the user's tenant, got {insert_payload.get('company_id')}"
 
 
 class TestUpdateTicketAuth:
@@ -344,7 +376,7 @@ class TestUpdateTicketAuth:
         }
 
         profile_query = MagicMock()
-        profile_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(data=profile)
+        profile_query.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(data=[profile])
         ticket_query = MagicMock()
         ticket_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(data=ticket)
 
@@ -396,8 +428,9 @@ class TestUpdateTicketAuth:
         updated = {**ticket, "status": "closed"}
 
         profile_query = MagicMock()
-        profile_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(data=profile)
-
+        profile_query.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=[profile]
+        )
         ticket_query = MagicMock()
         ticket_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(data=ticket)
         ticket_query.update.return_value.eq.return_value.execute.return_value = MagicMock(data=[updated])
@@ -480,6 +513,17 @@ class TestUpdateTicketValidation:
         response = client.patch("/tickets/ticket-123", json={"priority": 5}, headers=AUTH_HEADERS)
         assert response.status_code == 422
 
+    @pytest.mark.parametrize("field", ["status", "priority"])
+    def test_update_ticket_rejects_explicit_null_status_priority(self, field):
+        """Explicit null for status/priority is 422, not a misleading 404.
+
+        Both columns are NOT NULL: a null would reach the DB, fail, and the
+        update helper would return {} — which the endpoint reads as "ticket
+        not found". Rejecting it at validation keeps the error honest.
+        """
+        response = client.patch("/tickets/ticket-123", json={field: None}, headers=AUTH_HEADERS)
+        assert response.status_code == 422
+
 
 class TestUpdateTicketTenantMatrix:
     """Tenant/owner authorization matrix for PATCH /tickets/{ticket_id} (issue #4186).
@@ -491,8 +535,8 @@ class TestUpdateTicketTenantMatrix:
     @staticmethod
     def _mock_queries(mock_supabase, profile, ticket, updated=None):
         profile_query = MagicMock()
-        profile_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
-            data=profile
+        profile_query.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=[profile]
         )
         ticket_query = MagicMock()
         ticket_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
@@ -551,8 +595,8 @@ class TestUpdateTicketTenantMatrix:
             data=None
         )
         profile_query = MagicMock()
-        profile_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
-            data=profile
+        profile_query.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=[profile]
         )
         mock_supabase.table.side_effect = [ticket_query, profile_query]
 
@@ -564,15 +608,20 @@ class TestUpdateTicketTenantMatrix:
 
     @patch("backend.routers.tickets.supabase")
     def test_update_missing_profile_returns_404(self, mock_supabase):
-        """PATCH with no user profile is 404 (profile is the tenant source)."""
+        """PATCH with no user profile is 404 (profile is the tenant source).
+
+        The profile lookup is a bounded list query: a zero-row result is an
+        empty list, not a `.single()` APIError, so it maps to 404 here
+        rather than the generic 503 lookup-failure path.
+        """
         ticket = {"id": "ticket-123", "user_id": "test-user-id-123", "company_id": "test-company-id"}
         ticket_query = MagicMock()
         ticket_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
             data=ticket
         )
         profile_query = MagicMock()
-        profile_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
-            data={}
+        profile_query.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=[]
         )
         mock_supabase.table.side_effect = [ticket_query, profile_query]
 
@@ -581,6 +630,69 @@ class TestUpdateTicketTenantMatrix:
         assert response.status_code == 404
         assert "User profile not found" in response.json()["detail"]
         ticket_query.update.assert_not_called()
+
+    @patch("backend.routers.tickets.supabase")
+    def test_update_profile_lookup_failure_returns_503(self, mock_supabase):
+        """A genuine profile-lookup failure is 503, not 404 or 403."""
+        ticket = {"id": "ticket-123", "user_id": "test-user-id-123", "company_id": "test-company-id"}
+        ticket_query = MagicMock()
+        ticket_query.select.return_value.eq.return_value.single.return_value.execute.return_value = MagicMock(
+            data=ticket
+        )
+        profile_query = MagicMock()
+        profile_query.select.return_value.eq.return_value.limit.return_value.execute.side_effect = Exception(
+            "connection failed"
+        )
+        mock_supabase.table.side_effect = [ticket_query, profile_query]
+
+        response = client.patch("/tickets/ticket-123", json={"status": "closed"}, headers=AUTH_HEADERS)
+
+        assert response.status_code == 503
+        assert "Failed to resolve tenant linkage" in response.json()["detail"]
+        ticket_query.update.assert_not_called()
+
+    @patch("backend.routers.tickets.supabase")
+    def test_update_null_tenant_denied(self, mock_supabase):
+        """PATCH is 403 when neither the profile nor the ticket has a tenant."""
+        profile = {"id": "test-user-id-123", "company_id": None, "role": "admin"}
+        ticket = {"id": "ticket-123", "user_id": "test-user-id-123", "company_id": None}
+        ticket_query, _ = self._mock_queries(mock_supabase, profile, ticket)
+
+        response = client.patch("/tickets/ticket-123", json={"status": "closed"}, headers=AUTH_HEADERS)
+
+        assert response.status_code == 403
+        assert "not authorized for this tenant" in response.json()["detail"]
+        ticket_query.update.assert_not_called()
+
+    @patch("backend.routers.tickets.supabase")
+    def test_update_profile_without_tenant_denied(self, mock_supabase):
+        """PATCH is 403 when the profile has no tenant, even if the ticket does."""
+        profile = {"id": "test-user-id-123", "company_id": None, "role": "admin"}
+        ticket = {"id": "ticket-123", "user_id": "test-user-id-123", "company_id": "test-company-id"}
+        ticket_query, _ = self._mock_queries(mock_supabase, profile, ticket)
+
+        response = client.patch("/tickets/ticket-123", json={"status": "closed"}, headers=AUTH_HEADERS)
+
+        assert response.status_code == 403
+        assert "not authorized for this tenant" in response.json()["detail"]
+        ticket_query.update.assert_not_called()
+
+    @patch("backend.routers.tickets.supabase")
+    def test_update_omitted_fields_unchanged(self, mock_supabase):
+        """Fields omitted from a PATCH are not sent to the update at all."""
+        profile = {"id": "test-user-id-123", "company_id": "test-company-id", "role": "user"}
+        ticket = {"id": "ticket-123", "user_id": "test-user-id-123", "company_id": "test-company-id"}
+        updated = {**ticket, "description": "Updated description"}
+        ticket_query, _ = self._mock_queries(mock_supabase, profile, ticket, updated=updated)
+
+        response = client.patch(
+            "/tickets/ticket-123",
+            json={"description": "Updated description"},
+            headers=AUTH_HEADERS,
+        )
+
+        assert response.status_code == 200
+        ticket_query.update.assert_called_once_with({"description": "Updated description"})
 
 
 class TestGetTicketAuditLogsAuth:

@@ -35,19 +35,25 @@ def _resolve_user_profile(supabase_client, user_id: str) -> dict:
     Mirrors the profile lookup in POST /tickets/save: a missing profile is
     a 404, a lookup failure is a 503 — never silently treated as "no
     tenant". The profile is the only source for company_id and role.
+
+    Uses a bounded list query (.limit(1)) instead of .single(): with the
+    declared supabase-py 2.22.4, a zero-row .single() raises APIError
+    (PGRST116), which the generic handler below would map to 503 before
+    the missing-profile check could run. An empty list is the missing
+    profile, unambiguously.
     """
     try:
         profile_res = (
             supabase_client.table("profiles")
             .select("company_id, company, role")
             .eq("id", user_id)
-            .single()
+            .limit(1)
             .execute()
         )
-        profile = profile_res.data or {}
-        if not profile:
+        rows = profile_res.data or []
+        if not rows:
             raise HTTPException(status_code=404, detail="User profile not found")
-        return profile
+        return rows[0]
     except HTTPException:
         raise
     except Exception as profile_error:
@@ -276,7 +282,11 @@ async def get_ticket_by_id(ticket_id: str, user: dict = Depends(get_current_user
     if not user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
     profile = _resolve_user_profile(supabase, user_id)
-    if ticket.get("company_id") != profile.get("company_id"):
+    # profiles.company_id and tickets.company_id are both nullable, so a
+    # missing tenant on either side must be a 403 — None == None would
+    # otherwise grant access to a tenantless ticket.
+    tenant_id = profile.get("company_id")
+    if not tenant_id or ticket.get("company_id") != tenant_id:
         raise HTTPException(status_code=403, detail="User not authorized for this tenant")
     return ticket
 
@@ -349,7 +359,11 @@ async def update_ticket(ticket_id: str, request: TicketUpdateRequest, user: dict
     if not user_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
     profile = _resolve_user_profile(supabase, user_id)
-    if ticket.get("company_id") != profile.get("company_id"):
+    # profiles.company_id and tickets.company_id are both nullable, so a
+    # missing tenant on either side must be a 403 — None == None would
+    # otherwise grant access to a tenantless ticket.
+    tenant_id = profile.get("company_id")
+    if not tenant_id or ticket.get("company_id") != tenant_id:
         raise HTTPException(status_code=403, detail="User not authorized for this tenant")
 
     role = str(profile.get("role") or "").lower()

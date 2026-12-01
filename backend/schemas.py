@@ -74,6 +74,14 @@ class TicketUpdateRequest(BaseModel):
 
     @model_validator(mode="after")
     def _require_at_least_one_field(self) -> "TicketUpdateRequest":
+        # status and priority are NOT NULL columns: an explicitly supplied
+        # null would reach the DB, fail, and surface as a misleading 404
+        # ("Ticket not found" for an existing ticket) via the update
+        # helper's empty-dict return. Omitted fields are fine — they keep
+        # their current values and never appear in model_fields_set.
+        for name in ("status", "priority"):
+            if name in self.model_fields_set and getattr(self, name) is None:
+                raise ValueError(f"{name} must not be null")
         if not self.model_fields_set:
             raise ValueError("At least one field must be provided for update")
         return self
